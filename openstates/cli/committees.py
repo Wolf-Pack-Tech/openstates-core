@@ -197,10 +197,14 @@ class CommitteeDir:
         self.abbr = abbr
         # allow overriding directory explicitly, useful for testing
         self.directory = directory if directory else get_data_path(abbr) / "committees"
-        # chamber -> name -> Committee
-        self.coms_by_parent_and_name: defaultdict[str, dict[str, Committee]] = (
-            defaultdict(dict)
-        )
+        # chamber or com id -> com name -> Committee
+        self.coms_by_parent_and_name: defaultdict[
+            str, dict[str, Committee]
+        ] = defaultdict(dict)
+        # com id -> com name
+        self.com_names_to_ids: defaultdict[str, str] = defaultdict(str)
+        # com name -> com id
+        self.com_ids_to_names: defaultdict[str, str] = defaultdict(str)
         self.errors = []
         # person matcher will be prepared if/when needed
         self.person_matcher: typing.Optional[PersonMatcher] = None
@@ -212,6 +216,8 @@ class CommitteeDir:
             try:
                 com: Committee = Committee.load_yaml(filename)
                 self.coms_by_parent_and_name[com.parent or com.chamber][com.name] = com
+                self.com_names_to_ids[com.name] = com.id
+                self.com_ids_to_names[com.id] = com.name
             except ValidationError as ve:
                 if raise_errors:
                     raise
@@ -370,13 +376,17 @@ class CommitteeDir:
                     )
 
     def get_merge_plan_by_parent(
-        self, parent: str, new_data: list[ScrapeCommittee]
+        self, parent_name: str, new_data: list[ScrapeCommittee]
     ) -> DirectoryMergePlan:
-        existing_names = set(self.coms_by_parent_and_name[parent].keys())
-        new_names = {com.name for com in new_data}
-        parent_names = {
-            c.id: c.name for c in self.coms_by_parent_and_name[parent].values()
-        }
+        # if it's not in the dict, it must be a chamber name
+        parent_id: str = (
+            self.com_names_to_ids[parent_name]
+            if parent_name in self.com_names_to_ids
+            else parent_name
+        )
+
+        existing_names = set(self.coms_by_parent_and_name[parent_id].keys())
+        new_names = {new_com.name for new_com in new_data}
 
         names_to_add = new_names - existing_names
         names_to_remove = existing_names - new_names
@@ -384,18 +394,27 @@ class CommitteeDir:
         to_merge = list()
         same = 0
 
-        for com in new_data:
-            if com.name in names_to_compare:
+        for new_com in new_data:
+            if new_com.name in names_to_compare:
                 # reverse a saved Committee to a ScrapeCommittee for comparison
-                existing = self.coms_by_parent_and_name[parent][com.name]
-                com_without_id = existing.dict()
-                if com_without_id["parent"]:
-                    com_without_id["parent"] = parent_names[com_without_id["parent"]]
-                com_without_id.pop("id")
-                com_without_id.pop("jurisdiction")
-                rev_sc = ScrapeCommittee(**com_without_id)
-                if com != rev_sc and com.parent == rev_sc.parent:
-                    to_merge.append((existing, com))
+                existing_com = self.coms_by_parent_and_name[parent_id][new_com.name]
+                existing_com_dict = existing_com.dict()
+
+                # if it has a parent ID, convert it back to name
+                if existing_com_dict["parent"]:
+                    existing_com_dict["parent"] = self.com_ids_to_names[
+                        existing_com_dict["parent"]
+                    ]
+
+                # remove fields not present in ScrapeCommittee
+                existing_com_dict.pop("id")
+                existing_com_dict.pop("jurisdiction")
+
+                # create object representing what committee looked like when first scraped
+                rev_sc = ScrapeCommittee(**existing_com_dict)
+
+                if new_com != rev_sc and new_com.parent == rev_sc.parent:
+                    to_merge.append((existing_com, new_com))
                 else:
                     same += 1
 
@@ -478,13 +497,13 @@ def merge(abbr: str, input_dir: str, interactive: bool) -> None:
     """
     comdir = CommitteeDir(abbr)
 
-    coms_by_parent: defaultdict[str, list[ScrapeCommittee]] = defaultdict(list)
+    coms_by_parent_name: defaultdict[str, list[ScrapeCommittee]] = defaultdict(list)
     scraped_data = comdir.ingest_scraped_json(input_dir)
     for com in scraped_data:
-        coms_by_parent[com.parent or com.chamber].append(com)
+        coms_by_parent_name[com.parent or com.chamber].append(com)
 
-    for parent, coms in coms_by_parent.items():
-        plan = comdir.get_merge_plan_by_parent(parent, coms)
+    for parent_name, coms in coms_by_parent_name.items():
+        plan = comdir.get_merge_plan_by_parent(parent_name, coms)
 
         click.secho(
             f"{len(plan.names_to_add)} to add",
@@ -513,7 +532,7 @@ def merge(abbr: str, input_dir: str, interactive: bool) -> None:
 
             # remove old committees
             for name in plan.names_to_remove:
-                filename = comdir.get_filename_by_name(parent, name)
+                filename = comdir.get_filename_by_name(parent_name, name)
                 click.secho(f"removing {filename}", fg="red")
                 filename.unlink()
 
